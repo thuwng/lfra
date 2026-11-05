@@ -61,7 +61,7 @@ training/evaluation pipeline:
 | --- | --- |
 | SpaceFormer | Global-frame 3D rotary attention; the direct frame-choice comparison |
 | RoFormer | Sequential 1D rotary attention |
-| DIstanceRBF | Distance-RBF attention bias |
+| DistanceRBF | Distance-RBF attention bias |
 | LFGB | Distance, local direction and relative-frame attention bias |
 | IPA | Invariant Point Attention |
 | GVP | Geometric Vector Perceptron |
