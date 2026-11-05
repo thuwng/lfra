@@ -1,258 +1,140 @@
-# LFRA
+# LFRA: Local-Frame Rotary Attention
 
-Ten antibody epitope predictors that share one network and differ in exactly one
-place: the geometry module inside the antibody and antigen chain encoders. The
-input projections, the encoder shell, the two cross-attention layers, the
-prediction head, the loss, the optimizer, the splits and the evaluation are the
-same code for all ten, so a difference in score is attributable to the geometry
-mechanism and to nothing else.
+LFRA predicts antibody-specific epitopes on antigen surfaces using protein language
+model features and residue geometry. It takes AsEP's precomputed AntiBERTy features
+(via IgFold) for heavy- and light-chain CDRs, ESM-2 features for antigen surface
+residues, and their backbone N/CA/C coordinates.
 
-```
-baselines/     the ten methods, one shared shell, one config each
-ablations/     the four coordinate-perturbation protocols
-scripts/       run_local.sh
-```
+## Model
 
-## Dataset
+LFRA expresses each pair displacement in the query residue's local backbone frame:
 
-ASEP v1.2.0, antibody–antigen complexes with per-antigen-residue epitope labels.
-Point `data_root` at a directory holding:
-
-```
-asepv1-AbDb-IDs.txt        the complex list
-asepv1_interim_graphs/     precomputed per-complex graphs and PLM embeddings
-structures/                <abdbid>.pdb
-split_dict.pt              the train / validation / test assignment
+```text
+u_ij = R_i^T (x_j - x_i)
 ```
 
-Sequence features are protein-language-model embeddings only, from a fixed pair the
-loader enforces and will not let a config contradict: **IgFold** for the antibody
-chain and **ESM-2** for the antigen chain. Input widths are read off the embeddings
-rather than configured. From each complex the loader selects the antibody CDR
-residues and the antigen surface residues, together with their backbone N, CA and C
-coordinates and an intra-chain edge index.
+These local coordinates determine the rotary phases in self-attention. For valid
+backbone frames, the representation is invariant to SE(3) rotations and translations
+by construction.
 
-Two evaluation splits are used throughout, chosen by `dataset.split_method`:
+Separate antibody and antigen encoders feed two cross-attention layers and a
+per-residue epitope classifier. Cross-attention uses antigen queries and antibody
+keys/values, without explicit cross-partner geometry. The default model has one
+encoder layer per partner, hidden width 256, eight heads, and five fixed frequencies
+per axis spanning 0.015–0.8 rad/Å (30 rotary and two non-rotary channels per head).
+See [the model](baselines/LFRA/model.py) and [configuration](baselines/configs/LFRA.yaml).
 
-| split | `split_method` | what it holds out |
-| --- | --- | --- |
-| `ratio` | `epitope_ratio` | complexes by ratio |
-| `group` | `epitope_group` | complexes by group |
+## Setup and training
 
-Storage is resolved by `baselines/runtime.py` in this order: environment variable,
-then `machine.local.json` at the repository root, then a repository-relative
-default. Copy `machine.local.json.example` to `machine.local.json` and edit it; that
-file is not versioned, and only these three keys are accepted.
-
-| key | environment variable | default |
-| --- | --- | --- |
-| `data_root` | `EPITOPE_DATA_ROOT` | `dataset/asepv1.2.0` |
-| `cache_root` | `EPITOPE_CACHE_ROOT` | `.local/cache` |
-| `runs_root` | `EPITOPE_RUNS_ROOT` | `.local/runs` |
-
-## Our model: LFRA
-
-**LFRA** — local-frame rotary attention. The rotary factor consumes the pair
-displacement expressed in the *query residue's own* N–CA–C frame,
-
-```
-R_i^T (x_j - x_i)
-```
-
-where `R_i` is assembled from normalized backbone directions and a cross product.
-Under any rigid motion `x ↦ Qx + t` the frame rotates with the molecule,
-`R_i ↦ Q R_i`, so the quantity entering every attention logit is unchanged
-identically — for every band and every displacement, with nothing learned and
-nothing approximated. Rotation and translation invariance is a property of the
-representation, not a behaviour training has to discover.
-
-The frame is built per residue from its own three backbone atoms, so the lever arm
-is short: the CA–N and CA–C bonds are about 1.46 and 1.52 Å. That is what makes the
-invariance exact, and it is also what makes the encoding sensitive to perturbations
-that jitter a residue's internal geometry rather than its position — see the two
-noise protocols below.
-
-At `d_model=256`, `n_heads=8` the head dimension is 32 and one band costs 3 axes × 2
-phases, so the cap is 5 bands. LFRA sits exactly at it:
-
-```
-bands          5 of a maximum 5     rope_dim 30, rest_dim 2   (93.75% / 6.25%)
-omega          0.015  0.040536  0.109545  0.296033  0.8   rad/A   (1.727 decades)
-lambda         418.88  155.00  57.36  21.22  7.85   A
-adjacent ratio 2.7024
-```
-
-2,562,561 parameters.
-
-## The variants
-
-`bash scripts/run_local.sh methods` lists them. Each is the same shell with a
-different geometry module; the parameter counts show how much each mechanism costs.
-
-| method | geometry module | params |
-| --- | --- | --- |
-| **LFRA** | local-frame 3D RoPE: the rotary factor consumes `R_i^T (x_j - x_i)` in the query's N–CA–C frame. Exactly invariant to rigid motion of the complex | 2,562,561 |
-| SpaceFormer | the same rotary mechanism in the **global** frame: consumes `x_j - x_i`. Translation invariant, rotation sensitive. The single-factor contrast against LFRA — same shell, same ladder, same parameter count | 2,562,561 |
-| RoFormer | standard sequential 1D RoPE over residue order. Receives the same coordinate tensors and ignores them: the control for "geometry versus token order" | 2,562,561 |
-| DIstanceRBF | additive head bias from a 16-centre Gaussian RBF over Euclidean pair distance, 0–30 Å, trainable width. Invariant by construction; cannot express direction | 2,562,819 |
-| LFGB | distance, local-frame displacement components and relative frame rotation concatenated into a pair MLP (28 → 32 → n_heads) added as an attention bias | 2,564,931 |
-| IPA | Invariant Point Attention: 4 query and 4 value points per head in the local frame, with the head output projection widened to absorb them | 2,776,145 |
-| GVP | Geometric Vector Perceptron layers over the dataset's own edge index, 16 RBF distance channels and 16 vector channels | 2,100,067 |
-| Geformer | edge-equivariant attention with 64 RBF channels over a 5 Å radius graph recomputed from the coordinates | 3,122,177 |
-| DeepInteract | GeoT encoder over a k=20 kNN graph rebuilt from full-chain N/CA/C/CB coordinates, 18 RBF channels, backbone torsions and a learned residue-position embedding | 7,176,609 |
-| NoGeometry | no chain encoder at all. The projections feed the two cross-attention layers directly, so no coordinate reaches any computation. The negative control | 1,508,353 |
-
-Three baselines are kept faithful to their published form rather than refactored
-into the shared shell, because refactoring them would replace the method being
-compared against:
-
-- **GVP** — its encoder does not use the shared residual attention block, ignores
-  `n_heads` and `dim_ff`, and supports batch size one only.
-- **Geformer** — replaces the shared pre-norm softmax residual block with its own
-  post-norm SiLU block without softmax, and recomputes a 5 Å radius graph instead of
-  using the dataset's edge index.
-- **DeepInteract** — reads the whole SEQRES chain rather than only the selected CDR
-  and surface residues. Permitted, because those chains are part of the dataset; its
-  ~590k-parameter position embedding and its single hardcoded GeoT layer are why it
-  is 2.8× the size of the rotary family.
-
-LFGB needs LAPACK at runtime for a frame decomposition and DeepInteract for an
-orthogonal initialization. Standard pip wheels of PyTorch include it; some CPU-only
-conda builds do not.
-
-## Ablations
-
-`bash scripts/run_local.sh protocols` lists the four. All of them are inference
-only: each loads the trained checkpoints and the threshold each one deployed, and
-perturbs the coordinates underneath.
-
-| protocol | points | seeds | complexes | what it tests |
-| --- | --- | --- | --- | --- |
-| `whole_rigid` | 3 | 42 | 50 per split | translation, SO(3) and SE(3) applied to the whole complex. Exact invariance is the prediction |
-| `independent_rigid` | 6 | 42, 43 | 50 each, drawn per seed | the antigen and the antibody moved independently, destroying the relative pose. Detects any model that reads across the interface |
-| `coordinate_noise` | 6 | 42 | whole test split | isotropic Gaussian noise drawn independently per atom (N, CA, C) |
-| `coordinate_noise_residue` | 6 | 42 | whole test split | one rigid jitter per residue, applied to N, CA and C together |
-
-The noise ladder is σ ∈ {0.05, 0.1, 0.25, 0.5, 1.0, 2.0} Å.
-
-The two noise protocols are not interchangeable, and it matters which one is quoted.
-Per-atom noise is the literal reading of "add noise to the coordinates", but the
-difference of two independent draws perturbs every bond vector by `N(0, 2σ²)` per
-component, so it changes bond lengths and spins the N–CA–C frame that LFRA's rotary
-factor is built on — at σ = 0.5 Å a 1.46 Å CA–N bond is displaced by about 1.8 Å and
-the frame rotates by tens of degrees. Per-residue jitter translates a residue's three
-backbone atoms together: bond lengths and frame orientation are preserved to float
-round-off and only the residue position moves, which is how coordinate error actually
-appears in an experimental structure. The first measures how much a method depends on
-frame orientation; the second measures how robust it is to coordinate error.
-
-A perturbation is a pure function of `(protocol, seed, complex)`, so every method sees
-byte-identical perturbed coordinates, and the diagnostic rotations are Haar-uniform
-over SO(3).
-
-Each run writes a per-run report, a summary and final metrics below `runs_root`.
-
-## Training
+Run commands from the repository root with a CUDA GPU. Prepare AsEP v1.2.0 with
+`asepv1-AbDb-IDs.txt`, `asepv1_interim_graphs/`, `structures/`, and `split_dict.pt`
+under the data root.
 
 ```bash
 pip install -r requirements.txt
-cp machine.local.json.example machine.local.json   # then edit the paths
+cp machine.local.json.example machine.local.json
+# Edit data_root, cache_root and runs_root in machine.local.json.
 
 bash scripts/run_local.sh train LFRA ratio 42
 bash scripts/run_local.sh train LFRA group 42
-bash scripts/run_local.sh train SpaceFormer ratio 42 --set hparams.max_epochs=50
 ```
 
-`train <method> <split> <seed>` writes one directory below `runs_root` containing the
-checkpoint, the resolved config, final metrics, test predictions and an artifact
-manifest. Repeat with seeds 42–46 and both splits for a five-seed result.
+The [example configuration](machine.local.json.example) defines the three storage
+paths; relative paths are resolved from the repository root. Environment variables
+`EPITOPE_DATA_ROOT`, `EPITOPE_CACHE_ROOT` and `EPITOPE_RUNS_ROOT` override the file.
 
-The launcher applies the one override any method needs: `NoGeometry` rejects encoder
-layers, so its layer count is set to zero. Every other method runs from its template
-unmodified. Anything else goes through `--set`:
+`ratio` and `group` select the official `epitope_ratio` and `epitope_group` splits.
+Repeat with seeds 43–46 for five training runs per split. Each run saves its
+checkpoint, resolved configuration, metrics and test predictions under `runs_root`.
+
+PLM features stay fixed. Training uses weighted BCE + 0.1 soft Dice and AdamW.
+Validation average precision selects the checkpoint; validation MCC selects the
+classification threshold, which is fixed for testing. Metrics pool antigen
+surface residues across the evaluation set.
+
+## Geometry-method comparisons
+
+Compare LFRA with the following encoders using the shared prediction head and
+training/evaluation pipeline:
+
+| Method | Encoding or control |
+| --- | --- |
+| SpaceFormer | Global-frame 3D rotary attention; the direct frame-choice comparison |
+| RoFormer | Sequential 1D rotary attention |
+| DIstanceRBF | Distance-RBF attention bias |
+| LFGB | Distance, local direction and relative-frame attention bias |
+| IPA | Invariant Point Attention |
+| GVP | Geometric Vector Perceptron |
+| Geformer | Equivariant attention on a radius graph |
+| DeepInteract | GeoT with full-chain structural context |
+| NoGeometry | Input projections feed cross-attention directly; no chain encoders |
+
+GVP, Geformer and DeepInteract retain their own encoder structures. Encoder
+capacity and structural inputs therefore vary across comparisons.
 
 ```bash
-python -m baselines.run --method LFRA --split ratio --set seed=42 \
-       --set hparams.geometry.n_rope_freqs=3
+bash scripts/run_local.sh train SpaceFormer ratio 42
 ```
 
-`--dry-run` prints the fully resolved config without touching the dataset or the GPU.
-`--build-cache-only` builds the feature caches and stops; `--eval-only` reloads a
-checkpoint and rewrites its metrics.
+Replace the method, split and seed as needed; settings are in
+[`baselines/configs/`](baselines/configs/).
 
-## Running an ablation
+## Rigid transformations
 
-Train the references first, then:
+These inference experiments reuse trained checkpoints and validation-selected
+thresholds. Translation, SO(3) rotation and SE(3) transformation are applied either
+to the whole complex or independently to each partner.
+
+| Protocol | Test subset per split | Transformation seeds |
+| --- | --- | --- |
+| `whole_rigid` | 50 complexes, sampled with seed 42 | 42 |
+| `independent_rigid` | 50 complexes per sampling seed | 42, 43 |
 
 ```bash
-bash scripts/run_local.sh protocols                     # what is available
-bash scripts/run_local.sh perturb whole_rigid
-bash scripts/run_local.sh perturb coordinate_noise_residue
-bash scripts/run_local.sh perturb coordinate_noise --method LFRA SpaceFormer
-bash scripts/run_local.sh perturb independent_rigid --split ratio --run-name '*_s4[2-6]'
+bash scripts/run_local.sh perturb whole_rigid --method LFRA SpaceFormer
+bash scripts/run_local.sh perturb independent_rigid --method LFRA SpaceFormer
 ```
 
-A protocol scores one reference checkpoint per method, split and seed, so the
-selection has to be exact. `--method`, `--split` and `--run-name` (shell globs) narrow
-it; the per-method counts are printed before the job starts, and that printout is what
-to check. Every checkpoint scored must have been trained by this tree: the driver
-refuses a checkpoint whose recorded implementation fingerprint differs, rather than
-silently loading weights into a different model.
+Train the selected methods first. Subsets and transformations are shared across
+methods and training seeds. Use `--split ratio` or `--split group` to narrow the
+evaluation. For a custom `runs_root`, also export `EPITOPE_RUNS_ROOT` to the same
+absolute path before running perturbations; the directory must be named `runs`.
 
-## Antibody-specificity ablation
+## Residue-level noise
 
-A separate experiment asks whether the model predicts the epitope of *this antibody's*
-target or merely where any antibody tends to bind on the antigen surface. It removes
-or replaces the antibody input and measures the effect, in two complementary parts,
-each run on a single local GPU.
-
-**Blind inference** (`ablations/blind_eval.py`) re-scores already-trained LFRA
-checkpoints with the antibody intervened on at test time, in four variants: `zero`
-and `mean` replace the antibody bundle with one fixed placeholder (the zero vector, or
-the mean training-set antibody embedding); `mismatched` attaches a different complex's
-real antibody, so the input is in distribution and only the pairing is wrong;
-`dispersion` attaches several donor antibodies and reports how far the prediction
-moves across them (a threshold-free measure of antibody conditioning). A clean forward
-is run alongside and is the reference every variant is compared against.
-
-**Blind-trained reference** (`ablations/blind_train.py`) retrains LFRA from scratch
-with the antibody removed, so the epitope is predicted from the antigen alone. It is
-the capacity-matched control: same architecture, hyperparameters, splits and seeds,
-minus the antibody.
-
-Both parts need the dataset set up as described in [Dataset](#dataset), and assume you
-have already trained the full LFRA reference (`train LFRA ...`).
+Each selected residue receives one Gaussian displacement applied jointly to its
+N, CA and C atoms, preserving within-residue backbone geometry and local-frame
+orientation while changing inter-residue geometry. Evaluate the whole test split
+at σ ∈ {0.05, 0.1, 0.25, 0.5, 1.0, 2.0} Å with perturbation seed 42.
 
 ```bash
-# 1. Retrain the antigen-only reference, one run per split and seed:
+bash scripts/run_local.sh perturb coordinate_noise_residue --method LFRA SpaceFormer
+```
+
+## Antibody conditioning
+
+Test whether predictions depend on antibody identity through two experiments:
+
+- **Inference interventions:** replace the antibody with a fixed zero/mean input,
+  swap in another complex's antibody, or measure prediction variation across donors.
+- **Antigen-only retraining:** train LFRA with a fixed antibody placeholder while
+  retaining its architecture and training settings.
+
+```bash
 bash scripts/run_local.sh blind-train ratio 42
 bash scripts/run_local.sh blind-train group 42
-#    ... repeat for seeds 43-46 (runs are written below the runs root)
-
-# 2. Blind inference on your trained LFRA checkpoints (every split/seed found there):
 bash scripts/run_local.sh blind-eval \
-    --checkpoints-root /path/to/trained_lfra_checkpoints \
-    --output /path/to/blind_inference_results.json
-
-# 3. Assemble the LaTeX result table:
+    --checkpoints-root /path/to/full_lfra_runs --output blind_inference.json
 bash scripts/run_local.sh table \
-    --full-root /path/to/trained_lfra_checkpoints \
-    --blind-train-root /path/to/blind_train_runs \
-    --blind-inference /path/to/blind_inference_results.json
+    --full-root /path/to/full_lfra_runs --blind-train-root /path/to/blind_train_runs \
+    --blind-inference blind_inference.json
 ```
 
-`--checkpoints-root` / `--full-root` is a directory holding one completed LFRA run per
-subdirectory (each with `best_model.pt`, `config.resolved.json` and
-`final_metrics.json`); `--blind-train-root` is the runs root that `blind-train` wrote
-to. `blind-eval` discovers runs from their `final_metrics.json`, so the run-name
-pattern does not matter. `table` prints the LaTeX table — full LFRA, the retrained
-antigen-only model, and the four inference-time variants — followed by the
-threshold-free dispersion spread.
+Repeat retraining with seeds 43–46. The full-reference directory must contain only
+completed full LFRA runs, one subdirectory per split/seed, each with
+`best_model.pt`, `config.resolved.json` and `final_metrics.json`.
 
-## Licensing
+## License
 
-GPL-3.0; see `LICENSE`. `baselines/DeepInteract/layers.py` is adapted from
-DeepInteract, which is GPL-3.0, and its terms are kept at
-`baselines/DeepInteract/LICENSE`. The remaining directories carry MIT notices,
-retained as required — `baselines/LICENSE` and the per-method `LICENSE` files
-(`Geformer` is © Microsoft Corporation, the others © better-fcl).
+[GPL-3.0](LICENSE). Adapted components retain their license notices, including
+[DeepInteract](baselines/DeepInteract/LICENSE).
