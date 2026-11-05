@@ -1,0 +1,61 @@
+{
+  "callbacks": {
+    "early_stopping": {
+      "patience": 15
+    },
+    "lr_scheduler": {
+      "kwargs": {
+        "factor": 0.5,
+        "mode": "max",
+        "patience": 5
+      },
+      "name": "ReduceLROnPlateau"
+    }
+  },
+  "dataset": {
+    "id_list_path": "${EPITOPE_DATA_ROOT}/asepv1-AbDb-IDs.txt",
+    "interim_graph_dir": "${EPITOPE_DATA_ROOT}/asepv1_interim_graphs",
+    "normalize_plm": false,
+    "pdb_root": "${EPITOPE_DATA_ROOT}/structures",
+    "rebuild_cache": false,
+    "split_method": "epitope_group",
+    "split_path": "${EPITOPE_DATA_ROOT}/split_dict.pt",
+    "strict_coords": true,
+    "verbose": true
+  },
+  "debug_limit": 0,
+  "gpu": 0,
+  "hparams": {
+    "bce_weight": 1.0,
+    "d_model": 256,
+    "dice_smooth": 1.0,
+    "dice_weight": 0.1,
+    "dim_ff": 512,
+    "dropout": 0.1,
+    "focal_alpha": 0.25,
+    "focal_gamma": 2.0,
+    "focal_weight": 0.0,
+    "geometry": {},
+    "grad_clip": 1.0,
+    "max_epochs": 100,
+    "n_heads": 8,
+    "n_layers_ab": 1,
+    "n_layers_ag": 1,
+    "n_layers_cross": 2,
+    "pos_weight": null,
+    "progress": false
+  },
+  "method": "NoGeometry",
+  "monitor": "auprc",
+  "num_threads": 4,
+  "optimizer": {
+    "name": "AdamW",
+    "params": {
+      "lr": 0.0001,
+      "weight_decay": 1e-05
+    }
+  },
+  "seed": 42,
+  "split": "group",
+  "try_gpu": true
+}
