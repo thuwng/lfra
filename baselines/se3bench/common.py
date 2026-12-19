@@ -232,6 +232,23 @@ class GeometryPredictor(nn.Module):
             CrossAttentionLayer(d_model, n_heads, dim_ff, dropout)
             for _ in range(self.n_layers_cross)
         )
+        # CAI TIEN: hop nhat hai chieu. Bien moi truong LFRA_FUSION:
+        #   late   (mac dinh) = nhu bai goc, khang the ma hoa mot lan roi dong bang
+        #   mutual            = khang the duoc cap nhat boi khang nguyen giua cac tang cross
+        self.fusion_mode = os.environ.get("LFRA_FUSION", "late").lower()
+        if self.fusion_mode not in ("late", "mutual"):
+            raise ValueError(
+                f"LFRA_FUSION khong hop le: {self.fusion_mode} (chon late | mutual)"
+            )
+        print(f"[LFRA_FUSION] che do hop nhat: {self.fusion_mode}", flush=True)
+        self.cross_layers_rev = (
+            nn.ModuleList(
+                CrossAttentionLayer(d_model, n_heads, dim_ff, dropout)
+                for _ in range(self.n_layers_cross)
+            )
+            if self.fusion_mode == "mutual"
+            else None
+        )
         self.node_head = nn.Sequential(
             nn.Linear(d_model * 3, d_model),
             nn.LayerNorm(d_model),
@@ -310,9 +327,26 @@ class GeometryPredictor(nn.Module):
             self.ag_encoder, self.ag_proj(x_g), coords_ag, coords_n_ag, coords_c_ag,
             mask_g, coord_mask_ag, edge_index_ag, structure_ag,
         )
-        hidden_cross = hidden_ag
-        for layer in self.cross_layers:
-            hidden_cross = layer(hidden_cross, hidden_ab, target_mask=mask_g, memory_mask=mask_b)
+        if self.fusion_mode == "mutual":
+            # Khang the khong con dong bang: moi vong, khang nguyen cap nhat khang the
+            # va nguoc lai. Van khong dung toa do lien doi tac nao, nen tinh bat bien
+            # voi phep bien doi rigid doc lap cua hai phia duoc giu nguyen.
+            cross_ag, cross_ab = hidden_ag, hidden_ab
+            for layer_fwd, layer_rev in zip(self.cross_layers, self.cross_layers_rev):
+                next_ag = layer_fwd(
+                    cross_ag, cross_ab, target_mask=mask_g, memory_mask=mask_b
+                )
+                next_ab = layer_rev(
+                    cross_ab, cross_ag, target_mask=mask_b, memory_mask=mask_g
+                )
+                cross_ag, cross_ab = next_ag, next_ab
+            hidden_cross = cross_ag
+        else:
+            hidden_cross = hidden_ag
+            for layer in self.cross_layers:
+                hidden_cross = layer(
+                    hidden_cross, hidden_ab, target_mask=mask_g, memory_mask=mask_b
+                )
         features = torch.cat((hidden_ag, hidden_cross, hidden_ag * hidden_cross), dim=-1)
         logits = self.node_head(features).squeeze(-1)
         return logits * mask_g.to(logits.dtype)
