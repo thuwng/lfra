@@ -359,6 +359,34 @@ def masked_focal_loss(
     return loss.sum() / mask.sum().clamp_min(1).to(loss.dtype)
 
 
+def masked_count_loss(
+    logits: Tensor, target: Tensor, mask: Tensor
+) -> Tensor:
+    """Khop so luong epitope du doan voi so luong that, tren tung phuc hop.
+
+    EpiFormer goi day la 'per-graph count regularization' va trong ablation cua ho
+    (Bang 10) no la thanh phan cho muc tang lon nhat: F1 .329 -> .461.
+
+    Hai khac biet co y so voi cong thuc ||y_hat - y||_1 cua ho:
+
+    1) Dung |sum(p) - sum(y)| chu khong phai sum|p_i - y_i|. Dang per-residue cua ho
+       dap viec DU DOAN THUA, vi am ap dao duong ~12:1 nen ap luc rong la keo xuong.
+       Dung cho WALLE (recall .926, precision .114). LFRA thi NGUOC LAI: tren group no
+       du doan 1420 duong trong khi su that la 2867, tuc chi mot nua. Dang dem la
+       HAI CHIEU o muc phuc hop nen se day len, dung huong LFRA can.
+
+    2) Chia cho so luong that. LFRA chay batch size 1 va kich thuoc khang nguyen bien
+       thien 20..1500 residue, nen sai so dem tho se bi cac khang nguyen lon lan at
+       gradient. Chia cho sum(y) bien no thanh sai so dem TUONG DOI, khong thu nguyen.
+    """
+    valid = mask.to(logits.dtype)
+    probability = torch.sigmoid(logits) * valid
+    target = target * valid
+    true_count = target.sum()
+    diff = (probability.sum() - true_count).abs()
+    return diff / true_count.clamp_min(1.0)
+
+
 def compute_loss(
     logits: Tensor,
     target: Tensor,
@@ -377,6 +405,9 @@ def compute_loss(
             mask,
             smooth=float(hparams.get("dice_smooth", 1.0)),
         )
+    count_weight = float(hparams.get("count_weight", 0.0) or 0.0)
+    if count_weight:
+        loss = loss + count_weight * masked_count_loss(logits, target, mask)
     focal_weight = float(hparams.get("focal_weight", 0.0) or 0.0)
     if focal_weight:
         loss = loss + focal_weight * masked_focal_loss(
