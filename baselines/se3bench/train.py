@@ -319,6 +319,19 @@ def prepare_sample(sample: Any, device: torch.device) -> Dict[str, Tensor]:
     return output
 
 
+def adaptive_pos_weight(
+    target: Tensor, mask: Tensor, beta: float = 1.0, cap: float = 200.0
+) -> Tensor:
+    """pos_weight tinh RIENG cho tung phuc hop, thay vi mot hang so toan cuc."""
+    valid = mask.to(target.dtype)
+    n_pos = (target * valid).sum()
+    n_neg = valid.sum() - n_pos
+    ratio = n_neg / n_pos.clamp_min(1.0)
+    if beta != 1.0:
+        ratio = ratio.clamp_min(1.0).pow(beta)
+    return ratio.clamp(max=cap)
+
+
 def masked_bce_loss(
     logits: Tensor, target: Tensor, mask: Tensor, pos_weight: Tensor
 ) -> Tensor:
@@ -394,6 +407,13 @@ def compute_loss(
     pos_weight: Tensor,
     hparams: Dict[str, Any],
 ) -> Tensor:
+    if str(hparams.get("pos_weight_mode", "global")).lower() == "adaptive":
+        pos_weight = adaptive_pos_weight(
+            target,
+            mask,
+            beta=float(hparams.get("pos_weight_beta", 1.0)),
+            cap=float(hparams.get("pos_weight_cap", 200.0)),
+        )
     loss = float(hparams.get("bce_weight", 1.0)) * masked_bce_loss(
         logits, target, mask, pos_weight
     )
